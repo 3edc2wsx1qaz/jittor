@@ -45,8 +45,102 @@ namespace jittor
         has_input_shape_override = true;
     }
 
+    bool ExpandOpRunner::needsSlabs() const
+    {
+        return has_input_shape_override && out_[0]->shape.size() > 8 && !flattenDenseElementwise();
+    }
+
+    void ExpandOpRunner::setupOutputDesc()
+    {
+        if (needsSlabs()) outputTensors.resize(1, nullptr);
+        else BaseOpRunner::setupOutputDesc();
+    }
+
+    void ExpandOpRunner::expandSlabs()
+    {
+        auto *x = in_[0], *y = out_[0];
+        const int rank = y->shape.size();
+        USER_CHECK(rank <= 32 && input_shape_override.size() == rank && y->is_contiguous()
+                   && x->dtype() == y->dtype() && x->mem_ptr && y->mem_ptr)
+            << "Invalid ACL high-rank Expand layout";
+        const auto dtype = acl_payload_dtype(x);
+        const int64_t width = x->dsize(), span = x->storage_span_bytes();
+        const auto a = reinterpret_cast<uintptr_t>(x->mem_ptr);
+        const auto b = reinterpret_cast<uintptr_t>(y->mem_ptr);
+        USER_CHECK(width > 0 && span > 0 && span % width == 0
+                   && (y->dtype() != ns_complex64 || acl_complex_layout(y, true))
+                   && (a <= b ? b - a >= static_cast<uintptr_t>(span)
+                              : a - b >= static_cast<uintptr_t>(y->size)))
+            << "Invalid ACL Expand storage";
+
+        // A broadcast group has a zero read stride. Merge ordinary groups
+        // only if the source stride also permits the corresponding reshape.
+        std::vector<int64_t> input, output, strides;
+        int xi = 0;
+        int64_t count = 1;
+        for (int i = 0; i < rank; ++i) {
+            const bool expand = (bcast_mask >> i) & 1u;
+            const int64_t n = y->shape[i];
+            USER_CHECK(n > 0 && count <= INT64_MAX / width / n
+                       && input_shape_override[i] == (expand ? 1 : n)) << "Invalid ACL Expand extent";
+            count *= n;
+            int64_t stride = 0;
+            if (!expand || ((keepdims_mask >> i) & 1u)) {
+                USER_CHECK(xi < x->shape.size() && x->shape[xi] == input_shape_override[i])
+                    << "ACL Expand axis mismatch";
+                if (!expand) stride = x->storage_stride(xi);
+                ++xi;
+            }
+            if (n == 1) continue;
+            USER_CHECK(stride >= 0) << "Negative ACL Expand stride";
+            if (!input.empty() && (input.back() == 1) == expand
+                && stride <= INT64_MAX / n && strides.back() == stride * n) {
+                if (!expand) input.back() *= n;
+                output.back() *= n;
+                strides.back() = stride;
+            } else {
+                input.push_back(expand ? 1 : n);
+                output.push_back(n);
+                strides.push_back(stride);
+            }
+        }
+        USER_CHECK(xi == x->shape.size() && count == y->num && count * width == y->size)
+            << "ACL Expand size mismatch";
+        if (output.empty()) {
+            input = output = strides = {1};
+        }
+        const int prefix = std::max(0, static_cast<int>(output.size()) - 8);
+        const std::vector<int64_t> slab(output.begin() + prefix, output.end());
+        int64_t n = 1;
+        for (auto d : slab) n *= d;
+        auto *size = aclCreateIntArray(slab.data(), slab.size());
+        ScopedIntArrayGuard guard{size};
+        USER_CHECK(size) << "ACL Expand slab shape creation failed";
+        auto &pool = scratch->descriptors;
+        for (int64_t row = 0; row < count / n; ++row) {
+            int64_t offset = 0, index = row;
+            for (int i = prefix - 1; i >= 0; --i) {
+                offset += (index % output[i]) * strides[i];
+                index /= output[i];
+            }
+            const int64_t remaining = span / width - offset;
+            ScopedRecycledTensor src{&pool}, dst{&pool};
+            USER_CHECK(AcquireAclTensorLayout(pool, input.data() + prefix, slab.size(), dtype,
+                strides.data() + prefix, ACL_FORMAT_ND, &remaining, 1,
+                static_cast<char *>(x->mem_ptr) + offset * width, &src.tensor) == ACL_SUCCESS
+                && AcquireAclTensor(pool, slab, static_cast<char *>(y->mem_ptr) + row * n * width,
+                    n * width, dtype, &dst.tensor) == ACL_SUCCESS) << "ACL Expand slab descriptor failed";
+            ret = aclnnExpandGetWorkspaceSize(src.tensor, size, dst.tensor, &workspaceSize, &executor);
+            launch(ret, aclnnExpand, false);
+        }
+    }
+
     void ExpandOpRunner::setupInputDesc()
     {
+        if (needsSlabs()) {
+            inputTensors.resize(1, nullptr);
+            return;
+        }
         if (!has_input_shape_override || in_.size() != 1)
         {
             BaseOpRunner::setupInputDesc();
@@ -123,12 +217,16 @@ namespace jittor
         if (!inputTensors[0]) LOGf << name << ": input tensor creation failed.";
     }
 
-    void ExpandOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    void ExpandOpRunner::executeOp(AclOpRegistry::const_iterator &)
     {
         const bool fill = has_host_payload;
         has_host_payload = false;
         checkPayloadTypes();
         if (!out_[0]->num) return;
+        if (needsSlabs()) {
+            expandSlabs();
+            return;
+        }
         if (fill) {
             USER_CHECK(out_[0]->dtype() == ns_complex64 && out_[0]->is_contiguous())
                 << "ACL complex64 fill requires dense complex64 output";

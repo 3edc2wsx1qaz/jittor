@@ -237,6 +237,8 @@ namespace jittor
         {ns_logical_not, "LogicalNot"},
         {ns_bitwise_not, "BitwiseNot"},
         {ns_imag, "Imag"},
+        {ns_as_imag, "AsImag"},
+        {ns_conj, "Conj"},
         // binary op
         {ns_pow, "Pow"},
         {ns_maximum, "Maximum"},
@@ -532,11 +534,24 @@ namespace jittor
         INTERNAL_ASSERT(found->second.launcher()) << "Empty registered ACL launcher:" << cname;
         if (op->is_op(op_ids::unary()) || op->is_op(op_ids::contiguous()))
         {
-            if (std::strcmp(cname, "Imag") == 0)
+            auto *x = op->input(0), *z = op->output(0);
+            if (x->dtype() == ns_complex64 || z->dtype() == ns_complex64)
             {
-                if (op->input(0)->dtype() != ns_complex64 || op->output(0)->dtype() != ns_float32)
-                    return string("Imag only supports complex64 -> float32 on ACL");
+                const string name(cname);
+                if (x->shape != z->shape) return "Invalid ACL complex unary shape";
+                const bool extract = name == "Abs" || name == "Imag"
+                    || (name == "Cast" && z->dtype() == ns_float32);
+                const bool embed = name == "AsImag" || (name == "Cast" && x->dtype() == ns_float32);
+                const bool nonlinear = name == "Abs" || name == "Exp" || name == "Sin" || name == "Cos";
+                if ((!nonlinear && !extract && !embed && name != "Conj" && name != "Neg" && name != "Cast")
+                    || x->dtype() != (embed ? ns_float32 : ns_complex64)
+                    || z->dtype() != (extract ? ns_float32 : ns_complex64))
+                    return "Unsupported ACL complex unary signature";
+                if (nonlinear && z->num && !acl_complex_pair_available())
+                    return "Complex arithmetic requires an AscendC AIV compiler";
             }
+            else if (op->ns == ns_imag || op->ns == ns_as_imag || op->ns == ns_conj)
+                return "Unsupported ACL complex component dtype";
             else
             {
                 INTERNAL_ASSERT(found->second.supports(std::strcmp(cname, "Cast") == 0
@@ -549,23 +564,24 @@ namespace jittor
                 std::strcmp(cname, "Add") == 0 || std::strcmp(cname, "Sub") == 0
                 ? AclOpFunctions::QueryKind::Add : AclOpFunctions::QueryKind::Binary))
                 << "Wrong registered binary launcher signature:" << cname;
+        if (op->is_op(op_ids::binary())
+            && (op->input(0)->dtype() == ns_complex64
+                || op->input(1)->dtype() == ns_complex64
+                || op->output(0)->dtype() == ns_complex64))
+        {
+            if ((op->ns == ns_multiply || op->ns == ns_divide)
+                && op->input(0)->dtype() == ns_complex64 && op->input(1)->dtype() == ns_complex64
+                && op->output(0)->num && !acl_complex_pair_available())
+                return "Complex arithmetic requires an AscendC AIV compiler";
+            if (auto reason = acl_complex_binary_error(op->ns, op->input(0), op->input(1), op->output(0)))
+                return reason;
+        }
         for (auto *input : op->inputs())
             if (!acl_has_dtype(input->dtype()))
                 return string(cname) + " does not support input dtype " + string(input->dtype().to_cstring());
         for (auto *output : op->outputs())
             if (!acl_has_dtype(output->dtype()))
                 return string(cname) + " does not support output dtype " + string(output->dtype().to_cstring());
-        if (op->is_op(op_ids::binary())
-            && (op->ns == ns_add || op->ns == ns_subtract
-                || ((op->ns == ns_multiply || op->ns == ns_divide)
-                    && op->input(0)->dtype() != op->input(1)->dtype()))
-            && (op->input(0)->dtype() == ns_complex64
-                || op->input(1)->dtype() == ns_complex64
-                || op->output(0)->dtype() == ns_complex64))
-        {
-            if (auto reason = acl_complex_binary_error(op->ns, op->input(0), op->input(1), op->output(0)))
-                return reason;
-        }
         if (op->is_op(op_ids::reduce()) && op->input(0)->dtype() == ns_complex64
             && (op->ns != ns_add || op->output(0)->dtype() != ns_complex64))
             return "ACL complex64 reduction requires Sum";
@@ -745,7 +761,7 @@ namespace jittor
                 runner.add(rop->x, true);
                 auto *attr = new ReduceAttr();
                 for (int i = 0; i < rop->x->shape.size(); i++)
-                    if (rop->reduce_mask & (1 << i))
+                    if (rop->reduce_mask & (1u << i))
                         attr->axes.push_back(i);
                 attr->keepdims = (rop->x->shape.size() == rop->y->shape.size());
                 runner.op_attr.reset(attr);
@@ -761,7 +777,7 @@ namespace jittor
                 NanoVector xshape;
                 NanoVector zshape = bop->z->shape;
                 for (int i = 0; i < zshape.size(); i++)
-                    xshape.push_back((bop->bcast_mask & (1 << i)) ? 1 : zshape[i]);
+                    xshape.push_back((bop->bcast_mask & (1u << i)) ? 1 : zshape[i]);
                 runner.setInputShapeOverride(xshape, bop->bcast_mask, bop->keepdims_mask);
                 runner.add(bop->x, true);
                 runner.add(bop->z, false);

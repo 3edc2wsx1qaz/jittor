@@ -4,6 +4,7 @@
 include MANIFEST.in
 include README.en.md
 include backends/acl/include/acl_async_transfer.h
+include backends/acl/include/acl_complex_math.h
 include backends/acl/include/acl_foreach_coefficients.h
 include backends/acl/include/acl_fused_ascendc.h
 include backends/acl/include/acl_jittor.h

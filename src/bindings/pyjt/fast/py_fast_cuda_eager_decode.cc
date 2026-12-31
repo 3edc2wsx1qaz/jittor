@@ -116,15 +116,19 @@ PyObject* cuda_eager_unary(PyObject* x, int op_id, double p0, double p1, int fla
     if (!can_eager_cuda_var(x, xv, dev_id)) return none();
     if (!acl_eager_var_placement_ok(xv)) return none();
     const NanoString dt = xv->dtype();
-    if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16
-            && !(dt == ns_complex64 && op_id == static_cast<int>(FastUnaryOp::Neg))) return none();
+    const auto unary = static_cast<FastUnaryOp>(op_id);
+    const bool complex = dt == ns_complex64 && (unary == FastUnaryOp::Neg
+        || unary == FastUnaryOp::Exp || unary == FastUnaryOp::Abs
+        || unary == FastUnaryOp::Sin || unary == FastUnaryOp::Cos);
+    if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16 && !complex) return none();
+    const NanoString result_dtype = complex && unary == FastUnaryOp::Abs ? ns_float32 : dt;
     if (dt == ns_bfloat16 && !acl_soc_supports_bfloat16()) return none();
     const bool keep_implicit = !xv->placement.explicit_backend;
     VarPtr out;
     {
         FastEagerCudaScope scope(dev_id, true);
         if (!scope.try_entry.owns) return none();
-        out = alloc_cuda_var(xv->shape, dt, dev_id, xv->shape.size() == 0);
+        out = alloc_cuda_var(xv->shape, result_dtype, dev_id, xv->shape.size() == 0);
         if (keep_implicit) out->placement = TensorPlacement{};
         if (!acl_eager_unary(xv, op_id, p0, p1, flags, out.ptr))
             return none();

@@ -24,7 +24,7 @@ The three branches the CodeOp path carried are all still here:
 
 import jittor as jt
 
-from .._soc import allow_reduced_precision
+from .._soc import allow_reduced_precision, supports_fp32_cube
 
 
 def _allow_reduced_precision():
@@ -37,17 +37,64 @@ def _allow_reduced_precision():
     return allow_reduced_precision()
 
 
+def _rows(shape):
+    # An inferred -1 would lose the row count when the contraction is empty.
+    rows = 1
+    for n in shape:
+        rows *= n
+    return rows
+
+
+def _complex_product(a, b, trans_a, trans_b):
+    if trans_a and trans_b:
+        a = a.transpose(-1, -2)
+        trans_a = False
+    m, k = a.shape[-1 if trans_a else -2], a.shape[-2 if trans_a else -1]
+    n = b.shape[-2 if trans_b else -1]
+    if k != b.shape[-1 if trans_b else -2]:
+        raise RuntimeError("matmul: contracted dimensions do not match")
+    if k == 0:
+        # Retain both gradient edges without launching an empty cube product.
+        left = a.sum(-2 if trans_a else -1, keepdims=True)
+        right = b.sum(-1 if trans_b else -2, keepdims=True)
+        return (left.transpose(-1, -2) if trans_a else left) + (
+            right.transpose(-1, -2) if trans_b else right)
+    if not supports_fp32_cube():
+        raise RuntimeError("ACL complex64 matmul requires an FP32 cube")
+    shape = list(a.shape[:-2]) + [m, n]
+    # Fold after broadcast, before extracting lanes and stacking the result.
+    if a.ndim > 4:
+        batch = _rows(a.shape[:-2])
+        a = a.contiguous().reshape([batch] + list(a.shape[-2:]))
+        b = b.contiguous().reshape([batch] + list(b.shape[-2:]))
+
+    def product(x, y):
+        return jt.core.ops.mapped_matmul(x, y, trans_a, trans_b, False)
+
+    ar, ai, br, bi = a.real, a.imag, b.real, b.imag
+    real = product(ar, br) - product(ai, bi)
+    imag = product(ar, bi) + product(ai, br)
+    return jt.reinterpret_view(jt.stack([real, imag], -1), shape, "complex64")
+
+
 def mapped_matmul(x1, x2, trans_a=False, trans_b=False, bias=None):
     # MappedMatmulOp accepts strided layouts up to rank 4 directly via
     # aclnnMatmul / aclnnBatchMatMul / aclnnAddmm, materializing only
     # unsupported layouts inside the C++ op constructor.
-    allow_hf32 = _allow_reduced_precision()
+    complex_pair = str(x1.dtype) in ("complex64", "torch.complex64")
+    if x1.dtype != x2.dtype or (bias is not None and bias.dtype != x1.dtype):
+        raise RuntimeError("ACL matmul requires matching operand and bias dtypes")
+    if complex_pair and bias is not None:
+        return _complex_product(x1, x2, trans_a, trans_b) + bias
+    allow_hf32 = False if complex_pair else _allow_reduced_precision()
     if bias is None:
         eager_mm = getattr(jt.core, "_acl_eager_matmul", None)
         if eager_mm is not None:
             eager_out = eager_mm(x1, x2, bool(trans_a), bool(trans_b), bool(allow_hf32))
             if eager_out is not None:
                 return eager_out
+        if complex_pair:
+            return _complex_product(x1, x2, trans_a, trans_b)
         return jt.core.ops.mapped_matmul(x1, x2, trans_a, trans_b,
                                          allow_hf32)
     return jt.core.ops.mapped_matmul(x1, x2, trans_a, trans_b,
@@ -81,7 +128,7 @@ def align_operands(x1, x2):
             raise RuntimeError(
                 "matmul: batch dims do not broadcast, a:%s%s and b:%s%s"
                 % (x1.dtype, list(x1.shape), x2.dtype, list(x2.shape)))
-        batch.append(max(left, right))
+        batch.append(right if left == 1 else left)
     if list(x1.shape[:-2]) != batch:
         x1 = x1.expand(batch + list(x1.shape[-2:]))
         if rank > 4:
@@ -112,7 +159,7 @@ class MatmulACL:
             # A stack of matrices times one matrix is a single 2-D product
             # over the flattened stack: one GEMM rather than a batch of them,
             # and both reshapes are views.
-            flat = x1.reshape((-1, x1.shape[-1]))
+            flat = x1.reshape((_rows(x1.shape[:-1]), x1.shape[-1]))
             out = mapped_matmul(flat, x2, False, self.trans_x2)
             return out.reshape(list(x1.shape[:-1]) + [out.shape[-1]])
         x1, x2 = align_operands(x1, x2)
@@ -135,7 +182,7 @@ class LinearBiasACL:
             if not x._storage_is_contiguous():
                 x = x.contiguous()
             return mapped_matmul(x.reshape((1, x.shape[0])), weight, False, True, bias).reshape((weight.shape[0],))
-        flat = x.reshape((-1, x.shape[-1]))
+        flat = x.reshape((_rows(x.shape[:-1]), x.shape[-1]))
         out = mapped_matmul(flat, weight, False, True, bias)
         return out.reshape(list(x.shape[:-1]) + [weight.shape[0]])
 

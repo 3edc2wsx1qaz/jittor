@@ -28,6 +28,7 @@
 #include "utils/str_utils.h"
 #include "aclnn/aclnn.h"
 #include "bmm_op_acl.h"
+#include "acl_runtime.h"
 
 namespace jittor
 {
@@ -55,6 +56,10 @@ namespace jittor
 
     void BatchMatMulOpRunner::setupInputDesc()
     {
+        if (in_[0]->dtype() == ns_complex64) {
+            inputTensors.resize(in_.size(), nullptr);
+            return;
+        }
         auto input_num = in_.size();
         inputShapes.resize(input_num);
         for (size_t input_idx = 0; input_idx < input_num; input_idx++)
@@ -86,6 +91,10 @@ namespace jittor
     }
     void BatchMatMulOpRunner::setupOutputDesc()
     {
+        if (in_[0]->dtype() == ns_complex64) {
+            outputTensors.resize(out_.size(), nullptr);
+            return;
+        }
         auto output_num = out_.size();
         outputShapes.resize(output_num);
         for (size_t output_idx = 0; output_idx < output_num; output_idx++)
@@ -112,6 +121,12 @@ namespace jittor
 
     void BatchMatMulOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
+        if (in_[0]->dtype() == ns_complex64) {
+            USER_CHECK(acl_eager_matmul(in_[0], in_[1], out_[0],
+                                        jt_name == "bmm_trans_0", jt_name == "bmm_trans_1", false))
+                << "Invalid or unsupported ACL complex64 product";
+            return;
+        }
         acl_check_fp32_cube(cube_math_type, in_[0]->dtype(), "BatchMatMul");
         ret = aclnnBatchMatMulGetWorkspaceSize(inputTensors[0], inputTensors[1], outputTensors[0], cube_math_type, &workspaceSize, &executor);
         launch(ret, aclnnBatchMatMul, true);

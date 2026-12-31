@@ -266,6 +266,11 @@ PyObject* fast_matmul_dispatch(PyObject* a, PyObject* b, bool is_bmm,
         return nullptr;
 
     if (accel_backend == BackendId::Acl) {
+        auto* av = GET_RAW_PTR(VarHolder, a)->var;
+        auto* bv = GET_RAW_PTR(VarHolder, b)->var;
+        if (!av || !bv || av->dtype() != bv->dtype()
+                || (!is_gemm_dtype(av->dtype()) && av->dtype() != ns_complex64))
+            return nullptr;
         return acl_eager_matmul_fast(a, b, is_bmm, tensor_type);
     }
 

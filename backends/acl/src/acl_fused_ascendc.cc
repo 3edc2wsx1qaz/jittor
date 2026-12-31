@@ -67,6 +67,7 @@ extern char **environ;
 #include "utils/cache_compile.h"
 #include "acl_jittor.h"
 #include "acl_fused_ascendc.h"
+#include "acl_complex_math.h"
 #include "aclops/utils.h"
 
 namespace jittor
@@ -2298,6 +2299,7 @@ namespace jittor
             auto found = lib_cache.find(cache_key);
             if (found != lib_cache.end()) return found->second.symbol;
 
+            if (tag_prefix == "acl_complex_pair" && capture_held_frees) return nullptr;
             if (!tc.ready) { lib_cache[cache_key] = KernelLib(); return nullptr; }
 
             string disk_payload = "// jittor_ascendc_tc: ccec=" + tc.ccec
@@ -3292,6 +3294,188 @@ namespace jittor
 
     } // namespace
 
+    bool acl_complex_pair_available()
+    {
+        const char *soc = aclrtGetSocName();
+        return soc && std::strncmp(soc, "Ascend310", 9) != 0 && toolchain().ready;
+    }
+
+    namespace {
+        // Unlike complex_linear, each SSA value here is one logical pair.
+        // Only external inputs and materialized outputs occupy UB. Keep
+        // individual arithmetic operations identical for graph and eager.
+        struct ComplexPairPlan {
+            vector<Var *> args;
+            vector<bool> writes;
+            std::unordered_map<Var *, string> values;
+            std::ostringstream body;
+            int nodes = 0;
+            Var *ref = nullptr;
+
+            int argument(Var *v, bool write)
+            {
+                if (!acl_float_lane_layout(v, write, true) || !v->allocator || !v->allocator->is_cuda()
+                    || (write && !v->is_contiguous()) || args.size() >= kMaxArgs) return -1;
+                auto a = reinterpret_cast<uintptr_t>(v->mem_ptr);
+                for (size_t i = 0; i < args.size(); ++i) {
+                    if (!write && !writes[i]) continue;
+                    auto b = reinterpret_cast<uintptr_t>(args[i]->mem_ptr);
+                    if (a <= b ? b-a < uintptr_t(v->storage_span_bytes())
+                               : a-b < uintptr_t(args[i]->storage_span_bytes())) return -1;
+                }
+                args.push_back(v);
+                writes.push_back(write);
+                return int(args.size()) - 1;
+            }
+
+            bool append(const string &name, Var *x, Var *y, Var *out)
+            {
+                const bool binary = name == "Mul" || name == "RealDiv";
+                if (binary != bool(y) || (!binary && name != "Abs" && name != "Exp"
+                    && name != "Sin" && name != "Cos" && name != "Conj")) return false;
+                if (!ref) ref = out;
+                if (out->dtype() != (name == "Abs" ? ns_float32 : ns_complex64)
+                    || out->shape != ref->shape || out->num != ref->num || values.count(out)
+                    || !acl_float_lane_layout(out, true, false)) return false;
+                for (Var *v : {x, y}) {
+                    if (!v) continue;
+                    if (v->dtype() != ns_complex64 || v->shape != ref->shape || v->num != ref->num)
+                        return false;
+                    if (values.count(v)) continue;
+                    int j = argument(v, false);
+                    if (j < 0) return false;
+                    string id = std::to_string(j);
+                    if (v->is_contiguous()) {
+                        body << "Pair a" << id << "{u" << id << ".GetValue(2*i),u" << id
+                             << ".GetValue(2*i+1)};\n";
+                    } else {
+                        // Read-only strided inputs, including zero strides.
+                        body << "uint64_t k" << id << "=0, t" << id << "=off+i;\n";
+                        for (int d = int(v->shape.size())-1; d >= 0; --d) {
+                            if (v->shape[d] == 1) continue;
+                            body << "k" << id << "+=(t" << id << "%" << v->shape[d]
+                                 << "ull)*" << v->storage_stride(d) << "ull; t" << id
+                                 << "/=" << v->shape[d] << "ull;\n";
+                        }
+                        body << "Pair a" << id << "{g" << id << ".GetValue(2*k" << id << "),g"
+                             << id << ".GetValue(2*k" << id << "+1)};\n";
+                    }
+                    values[v] = "a" + id;
+                }
+                const string tmp = "v" + std::to_string(nodes++);
+                string fn = name == "RealDiv" ? "div" : name;
+                if (fn[0] >= 'A' && fn[0] <= 'Z') fn[0] += 'a'-'A';
+                body << "Pair " << tmp << "=pair_" << fn << "(" << values.at(x);
+                if (y) body << "," << values.at(y);
+                body << ");\n";
+                values[out] = tmp;
+                if (out->mem_ptr) {
+                    int j = argument(out, true);
+                    if (j < 0) return false;
+                    if (name == "Abs") body << "u" << j << ".SetValue(i," << tmp << ".r);\n";
+                    else body << "u" << j << ".SetValue(2*i," << tmp << ".r);u" << j
+                              << ".SetValue(2*i+1," << tmp << ".i);\n";
+                }
+                return true;
+            }
+
+            string render() const
+            {
+                std::ostringstream s, init, load, store, call;
+                s << "#include \"kernel_operator.h\"\n#include <acl/acl.h>\nusing namespace AscendC;\n"
+                  << acl_complex_math << "\nextern \"C\" __global__ __aicore__ void jt_pair(";
+                for (size_t j = 0; j < args.size(); ++j) {
+                    Var *v = args[j];
+                    int w = v->dsize() / 4;
+                    s << "GM_ADDR p" << j << ",";
+                    call << "static_cast<uint8_t*>(p[" << j << "]),";
+                    init << "// rank " << v->shape.size() << ", lanes " << w << "\n"
+                         << "GlobalTensor<float> g" << j << ";g" << j
+                         << ".SetGlobalBuffer((__gm__ float*)p" << j << ");\n";
+                    if (!v->is_contiguous()) continue;
+                    init << "auto u" << j << "=ub[" << j*512 << "];\n";
+                    if (writes[j])
+                        store << "DataCopyPad(g" << j << "[off*" << w << "],u" << j
+                              << ",DataCopyExtParams{1,count*" << w*4 << "u,0,0,0});\n";
+                    else
+                        load << "DataCopyPad(u" << j << ",g" << j << "[off*2],"
+                             << "DataCopyExtParams{1,count*8u,0,0,0},pp);\n";
+                }
+                s << "uint32_t n){\nTPipe pipe; TBuf<QuePosition::VECCALC> buf;\n"
+                  << "pipe.InitBuffer(buf," << args.size()*2048 << ");auto ub=buf.Get<float>();\n"
+                  << init.str() << R"PAIR(
+    DataCopyPadExtParams<float> pp{false,0,0,0};
+    for (uint64_t off = uint64_t(GetBlockIdx())*256; off<n; off+=uint64_t(GetBlockNum())*256) {
+        uint32_t count = n-off < 256 ? n-off : 256;
+)PAIR" << load.str() << R"PAIR(
+        event_t rd = static_cast<event_t>(pipe.FetchEventID(HardEvent::MTE2_S));
+        SetFlag<HardEvent::MTE2_S>(rd);
+        WaitFlag<HardEvent::MTE2_S>(rd);
+        for (uint32_t i=0; i<count; ++i) {
+)PAIR" << body.str() << R"PAIR(
+        }
+        event_t wr = static_cast<event_t>(pipe.FetchEventID(HardEvent::S_MTE3));
+        SetFlag<HardEvent::S_MTE3>(wr);
+        WaitFlag<HardEvent::S_MTE3>(wr);
+)PAIR" << store.str() << R"PAIR(
+        event_t done = static_cast<event_t>(pipe.FetchEventID(HardEvent::MTE3_S));
+        SetFlag<HardEvent::MTE3_S>(done);
+        WaitFlag<HardEvent::MTE3_S>(done);
+    }
+    PipeBarrier<PIPE_ALL>();
+}
+extern "C" void jt_pair_launch(void** p,uint32_t n,uint32_t blocks,void* stream) {
+    jt_pair<<<blocks,nullptr,(aclrtStream)stream>>>()PAIR" << call.str() << "n);\n}\n";
+                return s.str();
+            }
+
+            bool run() const
+            {
+                if (!ref || ref->num <= 0 || ref->num > UINT32_MAX
+                    || args.size()*2048 > kUbBudget || !acl_complex_pair_available()
+                    || std::find(writes.begin(), writes.end(), true) == writes.end()) return false;
+                auto fn = reinterpret_cast<LaunchFn>(
+                    acl_compile_ascendc_kernel("acl_complex_pair", render(), "jt_pair_launch"));
+                if (!fn) return false;
+                void *ptrs[kMaxArgs];
+                for (size_t i = 0; i < args.size(); ++i) ptrs[i] = args[i]->mem_ptr;
+                uint32_t blocks = std::min<int64_t>((ref->num+255)/256, std::max(1, vector_cores()));
+                fn(ptrs, ref->num, blocks, aclstream);
+                auto error = aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+                USER_CHECK(error == ACL_SUCCESS) << "ACL complex pair launch failed" << error;
+                acl_ascendc_maybe_sync();
+                return true;
+            }
+        };
+
+        bool fused_complex_pair(FusedOp *fop)
+        {
+            ComplexPairPlan plan;
+            for (Op *op : fop->ops) {
+                const auto kind = classify(op);
+                if ((kind != kBinary && kind != kUnary) || op->outputs().size() != 1
+                    || op->inputs().size() != (kind == kBinary ? 2 : 1)) return false;
+                const auto ns = op->ns;
+                const char *name = ns == ns_multiply ? "Mul" : ns == ns_divide ? "RealDiv"
+                    : ns == ns_exp ? "Exp" : ns == ns_sin ? "Sin" : ns == ns_cos ? "Cos"
+                    : ns == ns_abs ? "Abs" : ns == ns_conj ? "Conj" : nullptr;
+                if (!name || !plan.append(name, op->input(0),
+                    kind == kBinary ? op->input(1) : nullptr, op->output(0))) return false;
+            }
+            if (!plan.run()) return false;
+            ++fused_count;
+            fused_node_count += plan.nodes;
+            return true;
+        }
+    }
+
+    bool acl_complex_pair(const string &name, Var *x, Var *y, Var *out)
+    {
+        if (!out->num) return !x->num && (!y || !y->num);
+        ComplexPairPlan plan;
+        return plan.append(name, x, y, out) && plan.run();
+    }
+
     void exec_acl_private_uniform(Var *output, uint64 seed, int64 offset, int64 span)
     {
         USER_CHECK(output && output->dtype() == ns_float32 && output->is_contiguous()
@@ -3412,6 +3596,11 @@ extern "C" void jt_asc_launch(void** p, uint32_t, uint32_t blocks, void* stream)
     void *acl_compile_ascendc_kernel(const string &tag_prefix, const string &src,
                                      const char *symbol_name)
     {
+        if (tag_prefix == "acl_complex_pair") {
+            Toolchain strict = toolchain();
+            strict.flags += " -fno-fast-math -ffp-contract=off";
+            return compile_or_get_symbol_with_tc(tag_prefix, src, symbol_name, strict, "pair");
+        }
         return compile_or_get_symbol(tag_prefix, src, symbol_name);
     }
 
@@ -3465,7 +3654,7 @@ extern "C" void jt_asc_launch(void** p, uint32_t, uint32_t blocks, void* stream)
             return false;
 
         const bool complex_linear = fop->ops.front()->output(0)->dtype() == ns_complex64;
-        if (complex_linear && !dense_complex_linear(fop)) return false;
+        if (complex_linear && !dense_complex_linear(fop)) return fused_complex_pair(fop);
 
         const uint64 key = fop_struct_key(fop);
         std::shared_ptr<const Plan> plan;

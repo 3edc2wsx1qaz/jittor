@@ -29,6 +29,7 @@
 #include <aclnnop/aclnn_fill_scalar.h>
 #include "aclops/utils.h"
 #include "aclops/scan_op_acl.h"
+#include "aclops/transpose_op_acl.h"
 #include "ops/backend_dispatch.h"
 #include "bindings/pyjt/py_kernel_select.h"
 #include "bindings/pyjt/fast/py_fast_internal.h"
@@ -269,6 +270,10 @@ void *ensure_contiguous(Var *v, ScopedDeviceScratch &scratch, Allocator *alloc, 
     if (v->is_contiguous() && v->storage_offset_bytes == 0) return v->mem_ptr;
     const size_t bytes = static_cast<size_t>(v->num) * v->dtype().dsize();
     scratch.init(alloc, bytes, ctx);
+    if (v->shape.size() > 8) {
+        USER_CHECK(acl_permute_into(v, scratch.ptr, bytes)) << "Invalid ACL scan input layout";
+        return scratch.ptr;
+    }
     std::vector<int64_t> shape(v->shape.size());
     for (size_t i = 0; i < shape.size(); ++i) shape[i] = v->shape[i];
     aclTensor *src_raw = nullptr;
@@ -1906,10 +1911,11 @@ void exec_unary_scan_acl(ScanOp *op) {
     Allocator *alloc = runtime_executor().temp_allocator;
     const NanoString dt = op->x->dtype();
     const aclDataType orig_dt = get_dtype(dt);
-    const int64_t dim = op->dim;
-
-    std::vector<int64_t> shape(op->x->shape.size());
-    for (size_t i = 0; i < shape.size(); ++i) shape[i] = op->x->shape[i];
+    // ensure_contiguous below materializes any gaps before this reshape.
+    const int64_t dim = 1;
+    std::vector<int64_t> shape{1, op->x->shape[op->dim], 1};
+    for (int i = 0; i < op->x->shape.size(); ++i)
+        if (i != op->dim) shape[i < op->dim ? 0 : 2] *= op->x->shape[i];
 
     ScopedDeviceScratch x_contig_guard;
     void *x_ptr = ensure_contiguous(op->x, x_contig_guard, alloc, "scan_x_contig");
@@ -2051,8 +2057,17 @@ void exec_affine_scan_acl(ScanOp *op) {
 std::string acl_scan_unsupported_reason(Op *base) {
     auto *op = static_cast<ScanOp *>(base);
     if (!op || !op->x || !op->y) return "null scan operand";
-    if (op->x->shape.size() == 0 || op->x->shape.size() > 8)
-        return "scan rank out of [1, 8] for ACL";
+    if (op->dim < 0 || op->dim >= op->x->shape.size())
+        return "ACL scan axis out of range";
+    if (op->x->num) {
+        int64_t n = 1;
+        for (int i = 0; i < op->x->shape.size(); ++i) {
+            const int64_t d = op->x->shape[i];
+            if (d <= 0 || n > INT64_MAX / d) return "Invalid ACL scan shape";
+            n *= d;
+        }
+        if (n != op->x->num || n > INT64_MAX / 8) return "Invalid ACL scan size";
+    }
     const NanoString dt = op->x->dtype();
     if (dt == ns_bfloat16 && !acl_soc_supports_bfloat16())
         return "bfloat16 scan unsupported on this Ascend SoC";
@@ -2134,7 +2149,7 @@ bool acl_ascendc_unary_scan_run(
     if (dt_code < 0) return false;
     if (kind < ScanOp::Add || kind > ScanOp::Min) return false;
     const int rank = static_cast<int>(x->shape.size());
-    if (rank < 1 || rank > 8) return false;
+    if (rank < 1) return false;
     if (dim < 0) dim += rank;
     if (dim < 0 || dim >= rank) return false;
 
@@ -2285,7 +2300,7 @@ PyObject *acl_dispatch_scan(PyObject *const *args, Py_ssize_t nargs) {
             && dt != ns_int32 && dt != ns_int64 && dt != ns_complex64)
         return nullptr;
     const int rank = static_cast<int>(v->shape.size());
-    if (rank < 1 || rank > 8 || v->num <= 0) return nullptr;
+    if (rank < 1 || v->num <= 0) return nullptr;
 
     int dim = -1;
     bool is_prod = false;
@@ -2343,8 +2358,8 @@ PyObject *acl_dispatch_scan(PyObject *const *args, Py_ssize_t nargs) {
         // contiguous_storage alone can retain a dense slice's nonzero offset.
         auto dense = input->current_storage_offset_bytes() ? copy(input) : contiguous_storage(input);
         const auto original = input->shape;
-        if (rank == 8) {
-            // Reserve one axis for the pair without exceeding ScanOp's rank limit.
+        if (rank >= 8) {
+            // Reserve the component axis without exceeding CANN's descriptor limit.
             int64_t outer = 1, inner = 1;
             for (int i = 0; i < dim; ++i) outer *= original[i];
             for (int i = dim + 1; i < rank; ++i) inner *= original[i];
@@ -2356,7 +2371,7 @@ PyObject *acl_dispatch_scan(PyObject *const *args, Py_ssize_t nargs) {
         auto lanes = view(dense.ptr, shape, ns_float32);
         auto sums = scan_ctor(lanes.ptr, dim, ScanOp::Add, false, false);
         auto result = view(sums.ptr, dense->shape, ns_complex64);
-        if (rank == 8) result = reshape(result.ptr, original);
+        if (rank >= 8) result = reshape(result.ptr, original);
         return compat_fast_detail::wrap_like(args[0], new VarHolder(std::move(result)));
     }
     VarPtr out = scan_ctor(input, dim, kind, false, false);

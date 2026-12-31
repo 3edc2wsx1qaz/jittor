@@ -285,7 +285,8 @@ PyObject* acl_fast_linear_impl(PyObject* x, PyObject* weight, PyObject* bias) {
     if (wv->dtype() != dt || (bv && bv->dtype() != dt))
         return nullptr;
     const bool arp = (acl_allow_hf32 != 0);
-    if (!acl_dtype_allowed(dt, /*is_cube=*/true, arp))
+    if (dt == ns_complex64 ? acl_soc_caps().is_310
+                           : !acl_dtype_allowed(dt, /*is_cube=*/true, arp))
         return nullptr;
     const int xdim = static_cast<int>(xv->shape.size());
     if (xdim < 1 || wv->shape.size() != 2)
@@ -322,7 +323,8 @@ PyObject* acl_fast_linear_impl(PyObject* x, PyObject* weight, PyObject* bias) {
 
     if (PyObject* eager = acl_eager_linear_dispatch(x, weight, bias, arp))
         return eager;
-    if (PyErr_Occurred()) return nullptr;
+    // Training and unsupported layouts use the differentiable Python decomposition.
+    if (PyErr_Occurred() || dt == ns_complex64) return nullptr;
 
     static auto make_mapped_matmul =
         op_constructor<VarPtr, Var*, Var*, bool, bool, bool, vector<Var*>&&>("mapped_matmul");

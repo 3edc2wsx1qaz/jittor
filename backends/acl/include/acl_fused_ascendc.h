@@ -20,6 +20,9 @@ namespace jittor
     struct FusedOp;
     struct Var;
 
+    bool acl_complex_pair_available();
+    bool acl_complex_pair(const string &name, Var *x, Var *y, Var *out);
+
     // A private, versioned Philox4x32-10 raw32 stream. Unlike the optional
     // fusion optimization, this entry must succeed natively or throw. It
     // never uses the default CANN RNG or a host-generated output.

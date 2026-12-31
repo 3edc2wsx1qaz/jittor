@@ -97,7 +97,8 @@ PyObject* acl_eager_matmul_py_impl(PyObject* a_obj, PyObject* b_obj,
             || (b->placement.explicit_backend && b->placement.device.backend != BackendId::Acl))
         Py_RETURN_NONE;
     const NanoString dt = a->dtype();
-    if ((dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16) || b->dtype() != dt)
+    if ((dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16 && dt != ns_complex64)
+            || b->dtype() != dt)
         Py_RETURN_NONE;
     const size_t rank = a->shape.size();
     if (rank < 2 || b->shape.size() != rank) Py_RETURN_NONE;
@@ -220,7 +221,8 @@ PyObject* acl_eager_matmul_fast_impl(PyObject* a_obj, PyObject* b_obj,
     if (!acl_eager_var_placement_ok(a) || !acl_eager_var_placement_ok(b))
         return nullptr;
     const NanoString dt = a->dtype();
-    if ((dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16) || b->dtype() != dt)
+    if ((dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16 && dt != ns_complex64)
+            || b->dtype() != dt)
         return nullptr;
     const size_t rank = a->shape.size();
     const size_t b_rank = b->shape.size();
@@ -289,6 +291,10 @@ PyObject* acl_eager_linear_dispatch_impl(PyObject* x_obj, PyObject* w_obj,
                 || b_dev != x_dev || !acl_eager_var_placement_ok(bv))
             return nullptr;
     }
+    const NanoString dt = xv->dtype();
+    if ((dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16 && dt != ns_complex64)
+            || wv->dtype() != dt || (bv && bv->dtype() != dt))
+        return nullptr;
     const size_t xdim = xv->shape.size();
     if (xdim < 1 || wv->shape.size() != 2) return nullptr;
     const int64 out_f = wv->shape[0];

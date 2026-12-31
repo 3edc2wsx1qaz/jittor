@@ -3059,7 +3059,7 @@ static inline PyObject* try_acl_direct_reduce_method(
             && !(dt == ns_bfloat16 && acl_soc_supports_bfloat16()))
         return nullptr;
     const int nd = static_cast<int>(v->shape.size());
-    if (nd < 1 || nd > 8) return nullptr;
+    if (nd < 1 || (nd > 8 && dt != ns_complex64)) return nullptr;
     if (!v->is_contiguous()) {
         if (v->storage_span_bytes() <= 0) return nullptr;
         for (int i = 0; i < nd; ++i) {
@@ -4161,7 +4161,7 @@ PyObject* fast_contiguous(PyObject* self, PyObject* tensor_type) {
             && v->is_finished() && !v->is_meta && v->mem_ptr && v->allocator && v->allocator->is_cuda()
             && v->num > 0 && !v->flag(VarFlags::_kept) && !v->flag(VarFlags::_execution_failed)
             && (!v->dtype().is_complex() || (v->dtype() == ns_complex64
-                && v->shape.size() <= 8 && !v->has_unresolved_storage_layout()))
+                && !v->has_unresolved_storage_layout()))
             && acl_eager_var_placement_ok(v)) {
         const int dev_id = allocation_device(v->allocator).index;
         if (dev_id >= 0 && dev_id < 64) {

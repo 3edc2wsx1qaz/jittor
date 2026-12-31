@@ -48,6 +48,10 @@ namespace jittor
     }
     void MatMulOpRunner::setupInputDesc()
     {
+        if (in_[0]->dtype() == ns_complex64) {
+            inputTensors.resize(in_.size(), nullptr);
+            return;
+        }
         auto input_num = in_.size();
         inputShapes.resize(input_num);
         for (size_t input_idx = 0; input_idx < input_num; input_idx++)
@@ -76,8 +80,22 @@ namespace jittor
             }
         }
     }
+    void MatMulOpRunner::setupOutputDesc()
+    {
+        if (in_[0]->dtype() == ns_complex64) {
+            outputTensors.resize(out_.size(), nullptr);
+            return;
+        }
+        BaseOpRunner::setupOutputDesc();
+    }
     void MatMulOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
+        if (in_[0]->dtype() == ns_complex64) {
+            USER_CHECK(acl_eager_matmul(in_[0], in_[1], out_[0],
+                                        jt_name == "matmul_trans_0", jt_name == "matmul_trans_1", false))
+                << "Invalid or unsupported ACL complex64 product";
+            return;
+        }
         acl_check_fp32_cube(cube_math_type, in_[0]->dtype(), "MatMul");
         ret = aclnnMatmulGetWorkspaceSize(inputTensors[0], inputTensors[1], outputTensors[0], cube_math_type, &workspaceSize, &executor);
         launch(ret, aclnnMatmul, true);
@@ -377,9 +395,157 @@ namespace jittor
         destroy_nz();
     }
 
+    namespace
+    {
+        // The cube accepts dense float matrices. Unpack each operand once,
+        // then reuse two product buffers for both components on the same stream.
+        struct ComplexProduct : MatMulOpRunner
+        {
+            bool runProduct(Var *a, Var *b, Var *out, bool ta, bool tb, Var *bias)
+            {
+                if (!acl_complex_layout(a) || !acl_complex_layout(b)
+                    || !acl_complex_layout(out, true) || !out->is_contiguous()
+                    || (bias && !acl_complex_layout(bias)))
+                    return false;
+                const size_t rank = a->shape.size(), br = b->shape.size();
+                const bool flat = br == 2 && !ta;
+                if (!rank || br < 2 || (!flat && br != rank) || out->shape.size() != rank)
+                    return false;
+                const int64_t m = rank == 1 ? 1 : a->shape[rank - (ta ? 1 : 2)];
+                const int64_t k = a->shape[rank - (ta ? 2 : 1)];
+                const int64_t n = b->shape[br - (tb ? 2 : 1)];
+                if (b->shape[br - (tb ? 1 : 2)] != k || out->shape[rank - 1] != n
+                    || (rank > 1 && out->shape[rank - 2] != m)
+                    || (bias && (bias->shape.size() != 1 || bias->shape[0] != n)))
+                    return false;
+                for (size_t i = 0; i + 2 < rank; ++i)
+                    if (a->shape[i] != out->shape[i] || (!flat && a->shape[i] != b->shape[i]))
+                        return false;
+                if (!out->num) return true;
+                for (const auto *v : {a, b, bias}) {
+                    if (!v || !v->num) continue;
+                    if (!v->is_contiguous() && v->shape.size() > 8) return false;
+                    const auto d = reinterpret_cast<uintptr_t>(out->mem_ptr);
+                    const auto s = reinterpret_cast<uintptr_t>(v->mem_ptr);
+                    if (d < s ? s - d < static_cast<uintptr_t>(out->size)
+                              : d - s < static_cast<uintptr_t>(v->storage_span_bytes()))
+                        return false;
+                }
+
+                auto &pool = scratch->descriptors;
+                const int64_t rows = out->num / n;
+                if (!k) {
+                    if (!bias) {
+                        CHECK(aclrtMemsetAsync(out->mem_ptr, out->size, 0, out->size, aclstream)
+                              == ACL_SUCCESS);
+                        if (runtime_device_state().sync_run)
+                            CHECK(aclrtSynchronizeStream(aclstream) == ACL_SUCCESS);
+                        return true;
+                    }
+                    const int64_t shape[] = {rows, n}, strides[] = {0, bias->storage_stride(0)};
+                    const int64_t span = bias->storage_span_bytes() / 8;
+                    ScopedRecycledTensor src{&pool, nullptr}, dst{&pool, nullptr};
+                    if (AcquireAclTensorLayout(pool, shape, 2, ACL_INT64, strides, ACL_FORMAT_ND,
+                                               &span, 1, bias->mem_ptr, &src.tensor) != ACL_SUCCESS
+                        || AcquireAclTensor(pool, {rows, n}, out->mem_ptr, out->size,
+                                            ACL_INT64, &dst.tensor) != ACL_SUCCESS)
+                        return false;
+                    ret = aclnnInplaceCopyGetWorkspaceSize(dst.tensor, src.tensor, &workspaceSize, &executor);
+                    launch(ret, aclnnInplaceCopy, true);
+                    return true;
+                }
+                if (!acl_soc_supports_fp32_cube()) return false;
+                auto *alloc = get_allocator(Device{BackendId::Acl, acl_runtime_current_device()}, false);
+                auto *one = addmm_unit_scalar(ns_float32);
+                if (!alloc || !one) return false;
+
+                using Shape = std::vector<int64_t>;
+                const bool batched = br > 2;
+                auto matrix = [&](int64_t h, int64_t w) -> Shape {
+                    return batched ? Shape{rows / m, h, w} : Shape{h, w};
+                };
+                auto dense = [&](ScopedRecycledTensor &t, void *ptr, int64_t bytes,
+                                 Shape shape, bool trans = false) {
+                    t.pool = &pool;
+                    auto status = trans
+                        ? AcquireFakeTransAclTensor(pool, shape, ptr, bytes, ACL_FLOAT, &t.tensor)
+                        : AcquireAclTensor(pool, shape, ptr, bytes, ACL_FLOAT, &t.tensor);
+                    CHECK(status == ACL_SUCCESS) << "ACL complex product descriptor failed";
+                };
+                auto copy_lane = [&](Var *v, int lane, void *ptr, bool write) {
+                    Shape shape{v->num}, strides{2};
+                    if (!v->is_contiguous()) {
+                        shape.resize(v->shape.size());
+                        strides.resize(shape.size());
+                        for (size_t i = 0; i < shape.size(); ++i) {
+                            shape[i] = v->shape[i];
+                            strides[i] = shape[i] == 1 ? 0 : 2 * v->storage_stride(i);
+                        }
+                    }
+                    const int64_t span = v->storage_span_bytes() / 4;
+                    ScopedRecycledTensor view{&pool, aclCreateTensor(
+                        shape.data(), shape.size(), ACL_FLOAT, strides.data(), lane, ACL_FORMAT_ND,
+                        &span, 1, v->mem_ptr)};
+                    CHECK(view.tensor) << "ACL complex product lane descriptor failed";
+                    ScopedRecycledTensor packed;
+                    dense(packed, ptr, v->size / 2, shape);
+                    ret = aclnnInplaceCopyGetWorkspaceSize(
+                        write ? view.tensor : packed.tensor, write ? packed.tensor : view.tensor,
+                        &workspaceSize, &executor);
+                    launch(ret, aclnnInplaceCopy, write && lane == 1);
+                };
+                ScopedDeviceScratch buffers[9];
+                ScopedRecycledTensor tensor[9];
+                auto reserve = [&](int index, Var *v, Shape shape, bool trans = false) {
+                    buffers[index].init(alloc, v->size / 2, "ACL complex product");
+                    dense(tensor[index], buffers[index].ptr, v->size / 2, shape, trans);
+                };
+                const auto result_shape = matrix(batched ? m : rows, n);
+                for (int lane = 0; lane < 2; ++lane) {
+                    reserve(lane, a, ta ? matrix(k, m) : matrix(batched ? m : rows, k), ta);
+                    reserve(lane + 2, b, tb ? matrix(n, k) : matrix(k, n), tb);
+                    reserve(lane + 4, out, result_shape);
+                    if (bias) reserve(lane + 7, bias, {1, n});
+                }
+                reserve(6, out, result_shape);
+                for (int lane = 0; lane < 2; ++lane) {
+                    copy_lane(a, lane, buffers[lane].ptr, false);
+                    copy_lane(b, lane, buffers[lane + 2].ptr, false);
+                    if (bias) copy_lane(bias, lane, buffers[lane + 7].ptr, false);
+                }
+                for (int lane = 0; lane < 2; ++lane) {
+                    // Real = ArBr - AiBi. Imaginary = ArBi + AiBr.
+                    for (int j = 0; j < 2; ++j) {
+                        auto *lhs = tensor[j].tensor;
+                        auto *rhs = tensor[2 + (j ^ lane)].tensor;
+                        auto *dst = tensor[4 + j].tensor;
+                        ret = batched
+                            ? aclnnBatchMatMulGetWorkspaceSize(lhs, rhs, dst, 0, &workspaceSize, &executor)
+                            : aclnnMatmulGetWorkspaceSize(lhs, rhs, dst, 0, &workspaceSize, &executor);
+                        launch(ret, batched ? aclnnBatchMatMul : aclnnMatmul, false);
+                    }
+                    auto *p = tensor[4].tensor, *q = tensor[5].tensor, *sum = tensor[6].tensor;
+                    ret = lane
+                        ? aclnnAddGetWorkspaceSize(p, q, one, sum, &workspaceSize, &executor)
+                        : aclnnSubGetWorkspaceSize(p, q, one, sum, &workspaceSize, &executor);
+                    launch(ret, lane ? aclnnAdd : aclnnSub, false);
+                    if (bias) {
+                        ret = aclnnAddGetWorkspaceSize(sum, tensor[lane + 7].tensor, one, p,
+                                                       &workspaceSize, &executor);
+                        launch(ret, aclnnAdd, false);
+                    }
+                    copy_lane(out, lane, buffers[bias ? 4 : 6].ptr, true);
+                }
+                return true;
+            }
+        };
+    } // namespace
+
     bool acl_eager_matmul(
         Var *a, Var *b, Var *out, bool trans_a, bool trans_b, bool allow_hf32)
     {
+        if (a && a->dtype() == ns_complex64)
+            return ComplexProduct().runProduct(a, b, out, trans_a, trans_b, nullptr);
         if (!a || !b || !out || !a->mem_ptr || !b->mem_ptr || !out->mem_ptr)
             return false;
         const NanoString dt = a->dtype();
@@ -513,6 +679,8 @@ namespace jittor
     bool acl_eager_linear(
         Var *x, Var *w, Var *bias, Var *out, bool allow_hf32)
     {
+        if (x && x->dtype() == ns_complex64)
+            return ComplexProduct().runProduct(x, w, out, false, true, bias);
         if (!x || !w || !out || !x->mem_ptr || !w->mem_ptr || !out->mem_ptr)
             return false;
         if (bias && !bias->mem_ptr)

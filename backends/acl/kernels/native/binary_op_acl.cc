@@ -35,6 +35,7 @@
 #include "utils/str_utils.h"
 #include "aclnn/aclnn.h"
 #include "binary_op_acl.h"
+#include "acl_fused_ascendc.h"
 
 namespace jittor
 {
@@ -167,6 +168,11 @@ namespace jittor
     const char *acl_complex_binary_error(NanoString op, const Var *a, const Var *b, const Var *out)
     {
         const bool x = a->dtype() == ns_complex64, y = b->dtype() == ns_complex64;
+        if (x && y && (op == ns_multiply || op == ns_divide)) {
+            if (out->dtype() != ns_complex64 || a->shape != out->shape || b->shape != out->shape)
+                return "ACL complex pair requires aligned complex64 operands";
+            return nullptr;
+        }
         if (op == ns_add || op == ns_subtract)
         {
             if (!x || !y) return "Add/Sub requires matching complex64 dtypes on ACL";
@@ -201,6 +207,11 @@ namespace jittor
     void BinaryOpRunner::setupInputDesc()
     {
         const bool x = in_[0]->dtype() == ns_complex64, y = in_[1]->dtype() == ns_complex64;
+        if (x && y && (name == "Mul" || name == "RealDiv")) {
+            inputTensors.resize(2, nullptr);
+            outputTensors.resize(1, nullptr);
+            return;
+        }
         paired = ((name == "Add" || name == "Sub") && x && y)
             || (name == "Mul" && x != y) || (name == "RealDiv" && x && !y);
         if (!paired) return BaseOpRunner::setupInputDesc();
@@ -214,7 +225,7 @@ namespace jittor
 
     void BinaryOpRunner::setupOutputDesc()
     {
-        if (!paired) BaseOpRunner::setupOutputDesc();
+        if (!paired && outputTensors.empty()) BaseOpRunner::setupOutputDesc();
     }
 
     BinaryOpRunner::BinaryOpRunner() : BaseOpRunner("binary")
@@ -225,6 +236,11 @@ namespace jittor
 
     void BinaryOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
+        if (!paired && in_[0]->dtype() == ns_complex64 && in_[1]->dtype() == ns_complex64) {
+            USER_CHECK(acl_complex_pair(name, in_[0], in_[1], out_[0]))
+                << "ACL complex pair launch unavailable for" << name;
+            return;
+        }
         if (paired && !out_[0]->num) return;
         aclScalar *alpha = nullptr;
 

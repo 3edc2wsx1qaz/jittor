@@ -281,6 +281,8 @@ const AclOpRegistry& acl_op_registry() {
         {"VarCorrection", AclOpFunctions::direct(aclnnVarCorrection)},
         {"InplaceCopy", AclOpFunctions::direct(aclnnInplaceCopy)},
         {"InplaceZero", AclOpFunctions::direct(aclnnInplaceZero)},
+        {"Conj", AclOpFunctions::direct(aclnnInplaceCopy)},
+        {"AsImag", AclOpFunctions::direct(aclnnInplaceCopy)},
         {"Imag", AclOpFunctions::direct(aclnnInplaceCopy)},
     };
     return entries;

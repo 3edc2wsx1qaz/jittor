@@ -356,9 +356,13 @@ def linear_bias_supported(x, weight, bias):
         or len(b_shape) != 1
         or b_shape[0] != w_shape[0]
         or x_shape[-1] != w_shape[1]
-        or w_shape[0] <= 0
-        or w_shape[1] <= 0
     ):
+        return False
+    if _jittor_dtype_name(x.dtype) == "complex64":
+        return (x.dtype == weight.dtype == bias.dtype
+                and all(size >= 0 for size in x_shape) and w_shape[0] >= 0
+                and (w_shape[1] == 0 or supports_fp32_cube()))
+    if w_shape[0] <= 0 or w_shape[1] <= 0:
         return False
     for size in x_shape:
         if size <= 0:

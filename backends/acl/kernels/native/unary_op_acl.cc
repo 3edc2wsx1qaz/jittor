@@ -29,6 +29,8 @@
 #include "aclnn/aclnn.h"
 
 #include "unary_op_acl.h"
+#include "acl_fused_ascendc.h"
+#include "aclops/transpose_op_acl.h"
 
 namespace jittor
 {
@@ -44,8 +46,26 @@ namespace jittor
             && (!in_[0]->is_contiguous() || !out_[0]->is_contiguous());
     }
 
+    static bool complex_components(const string &name, Var *x, Var *out)
+    {
+        return name == "Conj" || name == "Imag" || name == "AsImag"
+            || (name == "Cast" && x->dtype() != out->dtype()
+                && (x->dtype() == ns_complex64 || out->dtype() == ns_complex64));
+    }
+
+    static bool nonlinear(const string &name, Var *x)
+    {
+        return x->dtype() == ns_complex64
+            && (name == "Exp" || name == "Abs" || name == "Sin" || name == "Cos");
+    }
+
     void UnaryOpRunner::setupInputDesc()
     {
+        if (complex_components(name, in_[0], out_[0]) || nonlinear(name, in_[0])) {
+            inputTensors.resize(1, nullptr);
+            outputTensors.resize(1, nullptr);
+            return;
+        }
         if (name == "Neg" && in_[0]->dtype() == ns_complex64) {
             inputTensors.resize(1, nullptr);
             outputTensors.resize(1, nullptr);
@@ -67,7 +87,8 @@ namespace jittor
 
     void UnaryOpRunner::setupOutputDesc()
     {
-        if (name == "Neg" && in_[0]->dtype() == ns_complex64) return;
+        if (complex_components(name, in_[0], out_[0]) || nonlinear(name, in_[0])
+            || (name == "Neg" && in_[0]->dtype() == ns_complex64)) return;
         if (!stridedHighRankCast()) { BaseOpRunner::setupOutputDesc(); return; }
         outputTensors.resize(1, nullptr);
     }
@@ -75,74 +96,73 @@ namespace jittor
     void UnaryOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         if (name == "Neg" && in_[0]->dtype() == ns_complex64 && !in_[0]->num) return;
-        // On-device complex64 -> float32 extraction (.real via Cast, .imag via
-        // Imag): interleaved (re, im) float32 pairs are copied via a stride-2
-        // ACL_FLOAT view with offset 0 (real) or 1 (imag) at full HBM bandwidth,
-        // avoiding both CPU fallback on Imag and CANN's slow complex64 Cast.
-        if ((name == "Imag" || name == "Cast")
-            && in_[0]->dtype() == ns_complex64
-            && out_[0]->dtype() == ns_float32)
-        {
-            auto *input = in_[0];
-            auto *output = out_[0];
-            if (input->num == 0) return;
-            const int64_t offset_f32 = (name == "Imag") ? 1 : 0;
-            const int64_t storage_len = std::max<int64_t>(
-                input->storage_span_bytes() / static_cast<int64_t>(sizeof(float)),
-                offset_f32 + 1);
-            const bool flatten_1d = input->is_contiguous() && output->is_contiguous();
-            vector<int64_t> src_shape;
-            vector<int64_t> src_strides;
-            if (flatten_1d)
-            {
-                src_shape = {input->num};
-                src_strides = {2};
-            }
-            else if (input->shape.size() == 0)
-            {
-                src_shape = {1};
-                src_strides = {2};
-            }
-            else
-            {
-                USER_CHECK(input->shape.size() <= 8)
-                    << "ACL complex64 view requires rank <= 8 for non-contiguous tensors, got "
-                    << input->shape.size();
-                src_shape.resize(input->shape.size());
-                src_strides.resize(input->shape.size());
-                for (size_t i = 0; i < input->shape.size(); ++i)
-                {
-                    const int64_t st = input->storage_stride(i);
-                    USER_CHECK(st >= 0)
-                        << "ACL complex64 view requires non-negative strides, got " << st;
-                    src_shape[i] = input->shape[i];
-                    src_strides[i] = st * 2;
+        auto *x = in_[0], *z = out_[0];
+        if (nonlinear(name, x)) {
+            USER_CHECK(acl_complex_pair(name, x, nullptr, z))
+                << "ACL complex pair launch unavailable for" << name;
+            return;
+        }
+        if (complex_components(name, x, z)) {
+            USER_CHECK(x->shape == z->shape && acl_float_lane_layout(x, false, true)
+                       && acl_float_lane_layout(z, true, true)) << "Invalid ACL component layout";
+            if (!x->num) return;
+            const auto a = reinterpret_cast<uintptr_t>(x->mem_ptr);
+            const auto b = reinterpret_cast<uintptr_t>(z->mem_ptr);
+            USER_CHECK(a <= b ? b-a >= uintptr_t(x->storage_span_bytes())
+                              : a-b >= uintptr_t(z->storage_span_bytes()))
+                << "Overlapping ACL component tensors";
+            // Prefer exact sign-bit inversion, including signaling NaNs.
+            if (name == "Conj" && acl_complex_pair(name, x, nullptr, z)) return;
+
+            // Use stride-two float views for component casts and for Conj
+            // without ccec. Each slab keeps its own physical strides.
+            const bool flat = x->is_contiguous() && z->is_contiguous();
+            const int rank = x->shape.size();
+            const int prefix = flat ? 0 : std::max(0, rank - 8);
+            int64_t slabs = 1;
+            for (int i = 0; i < prefix; ++i) slabs *= x->shape[i];
+            using Tensor = std::unique_ptr<aclTensor, decltype(&aclDestroyTensor)>;
+            auto view = [&](Var *v, int lane, int64_t slab) {
+                const int width = v->dsize() / sizeof(float);
+                int64_t shape[8] = {v->num}, strides[8] = {width}, offset = lane;
+                for (int i = prefix - 1; i >= 0; --i) {
+                    offset += (slab % v->shape[i]) * v->storage_stride(i) * width;
+                    slab /= v->shape[i];
+                }
+                int n = 1;
+                if (!flat && rank) {
+                    n = rank - prefix;
+                    for (int i = 0; i < n; ++i) {
+                        shape[i] = v->shape[prefix+i];
+                        strides[i] = shape[i] == 1 ? width : width * v->storage_stride(prefix+i);
+                    }
+                }
+                const int64_t span = v->storage_span_bytes() / sizeof(float);
+                Tensor t(aclCreateTensor(shape, n, ACL_FLOAT, strides, offset, ACL_FORMAT_ND,
+                                         &span, 1, v->mem_ptr), aclDestroyTensor);
+                USER_CHECK(t) << "ACL component descriptor creation failed";
+                return t;
+            };
+            for (int64_t slab = 0; slab < slabs; ++slab) {
+                auto src = view(x, name == "Imag", slab);
+                auto dst = view(z, name == "AsImag", slab);
+                ret = aclnnInplaceCopyGetWorkspaceSize(dst.get(), src.get(), &workspaceSize, &executor);
+                launch(ret, aclnnInplaceCopy, true);
+                if (name == "Conj") {
+                    auto imag = view(x, 1, slab);
+                    auto neg = view(z, 1, slab);
+                    ret = aclnnNegGetWorkspaceSize(imag.get(), neg.get(), &workspaceSize, &executor);
+                    launch(ret, aclnnNeg, true);
+                } else if (z->dtype() == ns_complex64) {
+                    auto zero = view(z, name != "AsImag", slab);
+                    ret = aclnnInplaceZeroGetWorkspaceSize(zero.get(), &workspaceSize, &executor);
+                    launch(ret, aclnnInplaceZero, true);
                 }
             }
-            using ScopedAclTensor = std::unique_ptr<aclTensor, decltype(&aclDestroyTensor)>;
-            ScopedAclTensor src_view(
-                aclCreateTensor(
-                    src_shape.data(), src_shape.size(), aclDataType::ACL_FLOAT,
-                    src_strides.data(), offset_f32, aclFormat::ACL_FORMAT_ND,
-                    &storage_len, 1, input->mem_ptr),
-                aclDestroyTensor);
-            USER_CHECK(src_view != nullptr) << "ACL complex64 view creation failed";
-            ScopedAclTensor owned_dst(nullptr, aclDestroyTensor);
-            aclTensor *dst_view = outputTensors[0];
-            if (flatten_1d)
-            {
-                int64_t out_shape_1d = output->num;
-                int64_t out_stride_1d = 1;
-                int64_t out_storage = output->num;
-                owned_dst.reset(aclCreateTensor(
-                    &out_shape_1d, 1, aclDataType::ACL_FLOAT,
-                    &out_stride_1d, 0, aclFormat::ACL_FORMAT_ND,
-                    &out_storage, 1, output->mem_ptr));
-                USER_CHECK(owned_dst != nullptr) << "ACL complex64 dst view creation failed";
-                dst_view = owned_dst.get();
-            }
-            ret = aclnnInplaceCopyGetWorkspaceSize(dst_view, src_view.get(), &workspaceSize, &executor);
-            launch(ret, aclnnInplaceCopy, true);
+            return;
+        }
+        if (stridedHighRankCast() && x->dtype() == z->dtype() && z->is_contiguous()) {
+            USER_CHECK(acl_permute(x, z)) << "Invalid ACL high-rank contiguous layout";
             return;
         }
         auto execute = [&] {

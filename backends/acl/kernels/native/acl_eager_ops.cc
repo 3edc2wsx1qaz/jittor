@@ -46,7 +46,9 @@
 #include "aclops/base_op.h"
 #include "aclops/gather_scatter_op_acl.h"
 #include "aclops/binary_op_acl.h"
+#include "acl_fused_ascendc.h"
 #include "aclops/reduce_op_acl.h"
+#include "aclops/transpose_op_acl.h"
 #include "aclops/utils.h"
 #include "aclops/scan_op_acl.h"
 #include "ops/scan_op.h"
@@ -228,6 +230,9 @@ bool acl_eager_unary(Var* x, int op_id, double p0, double p1, int flags, Var* ou
     if (!x->is_contiguous() || !out->is_contiguous()) return false;
     const NanoString dt = x->dtype();
     const auto op = static_cast<FastUnaryOp>(op_id);
+    if (dt == ns_complex64 && (op == FastUnaryOp::Abs || op == FastUnaryOp::Exp
+            || op == FastUnaryOp::Sin || op == FastUnaryOp::Cos))
+        return acl_complex_pair(unary_registry_name(op), x, nullptr, out);
     const bool paired = dt == ns_complex64 && op == FastUnaryOp::Neg;
     if (dt != out->dtype() || (!paired && !is_acl_eager_float(dt))) return false;
     const AclOpFunctions* grouped = cached_unary_entry(op_id);
@@ -300,7 +305,8 @@ bool acl_eager_unary(Var* x, int op_id, double p0, double p1, int flags, Var* ou
 bool acl_eager_complex_binary(NanoString a, NanoString b, int op_id) {
     const auto op = static_cast<FastBinaryOp>(op_id);
     if (a == ns_complex64 && b == ns_complex64)
-        return op == FastBinaryOp::Add || op == FastBinaryOp::Sub;
+        return op == FastBinaryOp::Add || op == FastBinaryOp::Sub
+            || op == FastBinaryOp::Mul || op == FastBinaryOp::Div;
     if (a == ns_complex64 && b == ns_float32)
         return op == FastBinaryOp::Mul || op == FastBinaryOp::Div;
     return a == ns_float32 && b == ns_complex64 && op == FastBinaryOp::Mul;
@@ -312,6 +318,9 @@ bool acl_eager_binary(Var* a, Var* b, int op_id, Var* out) {
     if (!a->is_contiguous() || !b->is_contiguous() || !out->is_contiguous()) return false;
     const NanoString dt = a->dtype();
     const auto op = static_cast<FastBinaryOp>(op_id);
+    if (dt == ns_complex64 && b->dtype() == dt
+            && (op == FastBinaryOp::Mul || op == FastBinaryOp::Div))
+        return acl_complex_pair(binary_registry_name(op), a, b, out);
     const bool paired = acl_eager_complex_binary(dt, b->dtype(), op_id);
     if (paired ? out->dtype() != ns_complex64
                : (b->dtype() != dt || out->dtype() != dt || !is_acl_eager_float(dt)))
@@ -678,11 +687,11 @@ bool acl_eager_cumsum(Var* x, int dim, Var* out) {
     if (x->num <= 0 || x->shape != out->shape || !x->is_contiguous() || !out->is_contiguous())
         return false;
     const size_t nd = x->shape.size();
-    if (nd < 1 || nd > 8 || dim < 0 || dim >= static_cast<int>(nd)) return false;
+    if (nd < 1 || dim < 0 || dim >= static_cast<int>(nd)) return false;
     const NanoString dt = x->dtype();
     if (dt == ns_float32 || dt == ns_complex64)
         return acl_ascendc_unary_scan_run(x, dim, ScanOp::Add, false, false, out);
-    if (out->dtype() != dt || !is_acl_eager_float(dt)) return false;
+    if (nd > 8 || out->dtype() != dt || !is_acl_eager_float(dt)) return false;
 
     std::vector<int64_t> sh(nd);
     for (size_t i = 0; i < nd; ++i) sh[i] = x->shape[i];
@@ -1196,10 +1205,10 @@ bool acl_eager_reduce(
     if (!x || !out || !x->mem_ptr || !out->mem_ptr) return false;
     if (x->num <= 0 || out->num <= 0 || !out->is_contiguous()) return false;
     const size_t nd = x->shape.size();
-    if (nd < 1 || nd > 8 || dims.empty()) return false;
+    if (nd < 1 || nd > 32 || dims.empty()) return false;
     const NanoString dt = x->dtype();
     const bool paired = !is_mean && dt == ns_complex64;
-    if (out->dtype() != dt || (!paired && !is_acl_eager_float(dt))) return false;
+    if (out->dtype() != dt || (!paired && (nd > 8 || !is_acl_eager_float(dt)))) return false;
     const bool x_contig = x->is_contiguous();
     if (!x_contig) {
         if (x->storage_span_bytes() <= 0) return false;
@@ -1207,16 +1216,16 @@ bool acl_eager_reduce(
             if (x->storage_stride(static_cast<int>(i)) < 0) return false;
         }
     }
-    uint8_t seen_mask = 0;
+    uint32_t seen_mask = 0;
     for (int64_t d : dims) {
         if (d < 0 || d >= static_cast<int64_t>(nd)) return false;
-        const uint8_t bit = static_cast<uint8_t>(1u << d);
+        const uint32_t bit = static_cast<uint32_t>(1u << d);
         if (seen_mask & bit) return false;
         seen_mask |= bit;
     }
     NanoVector expected_shape;
     for (size_t i = 0; i < nd; ++i) {
-        if (seen_mask & static_cast<uint8_t>(1u << i)) {
+        if (seen_mask & static_cast<uint32_t>(1u << i)) {
             if (keepdim) expected_shape.push_back(1);
         } else {
             expected_shape.push_back(x->shape[i]);
@@ -1512,113 +1521,12 @@ bool acl_eager_contiguous(Var* src, Var* out) {
     if (src->num <= 0 || out->num != src->num) return false;
     if (src->shape != out->shape || src->dtype() != out->dtype()) return false;
     if (!out->is_contiguous() || src->is_contiguous()) return false;
-    const int nd = static_cast<int>(src->shape.size());
-    if (nd < 1 || nd > 8) return false;
-    if (static_cast<int>(src->storage_strides.size()) != nd) return false;
-    for (int i = 0; i < nd; ++i) {
-        if (src->shape[i] <= 0 || src->storage_strides[i] < 0) return false;
-    }
-    const int64_t dsize = src->dsize();
-    if (dsize <= 0 || src->storage_span_bytes() < dsize) return false;
     const NanoString dt = src->dtype();
     const bool dt_ok = (dt == ns_float32 || dt == ns_float16
         || (dt == ns_bfloat16 && acl_soc_supports_bfloat16())
         || dt == ns_int64 || dt == ns_int32 || dt == ns_int8
         || dt == ns_uint8 || dt == ns_bool || dt == ns_complex64);
-    if (dt == ns_complex64 && (!acl_complex_layout(src) || !acl_complex_layout(out, true)
-            || !disjoint_payload(out, src))) return false;
-    if (!dt_ok) return false;
-
-    // Detect pure dense permutation of a contiguous base tensor (zero offset,
-    // all non-singleton dimensions form an exact permutation of contiguous
-    // strides). Dispatching aclnnPermute uses CANN's specialized high-bandwidth
-    // AICore transpose kernel rather than generic ViewCopy.
-    bool is_pure_permute = (src->storage_offset_bytes == 0
-                            && src->storage_span_bytes() == src->num * dsize);
-    std::vector<int64_t> base_sh;
-    std::vector<int64_t> perm_dims;
-    if (is_pure_permute) {
-        std::vector<int> non_unit;
-        non_unit.reserve(nd);
-        for (int i = 0; i < nd; ++i) {
-            if (src->shape[i] > 1) {
-                if (src->storage_strides[i] <= 0) {
-                    is_pure_permute = false;
-                    break;
-                }
-                non_unit.push_back(i);
-            }
-        }
-        if (is_pure_permute && !non_unit.empty()) {
-            std::sort(non_unit.begin(), non_unit.end(), [&](int a, int b) {
-                return src->storage_strides[a] > src->storage_strides[b];
-            });
-            int64_t expected_stride = 1;
-            for (int k = static_cast<int>(non_unit.size()) - 1; k >= 0; --k) {
-                const int ax = non_unit[k];
-                if (src->storage_strides[ax] != expected_stride) {
-                    is_pure_permute = false;
-                    break;
-                }
-                expected_stride *= src->shape[ax];
-            }
-            if (is_pure_permute && expected_stride == src->num) {
-                std::vector<int> order = non_unit;
-                for (int i = 0; i < nd; ++i) {
-                    if (src->shape[i] == 1) order.push_back(i);
-                }
-                base_sh.resize(nd);
-                perm_dims.resize(nd);
-                for (int b_ax = 0; b_ax < nd; ++b_ax) {
-                    base_sh[b_ax] = src->shape[order[b_ax]];
-                    perm_dims[order[b_ax]] = b_ax;
-                }
-            } else {
-                is_pure_permute = false;
-            }
-        } else {
-            is_pure_permute = false;
-        }
-    }
-
-    AclScratchGuard guard{acl_scratch_acquire()};
-    auto& pool = guard.s->descriptors;
-    const aclDataType acl_dt = acl_payload_dtype(src);
-
-    std::vector<int64_t> out_sh(nd);
-    for (int i = 0; i < nd; ++i) out_sh[i] = out->shape[i];
-
-    ScopedRecycledTensor out_t{&pool, nullptr};
-    if (AcquireAclTensor(pool, out_sh, out->mem_ptr, out->size, acl_dt, &out_t.tensor, false, nullptr) != ACL_SUCCESS)
-        return false;
-
-    uint64_t ws_size = 0;
-    aclOpExecutor* executor = nullptr;
-
-    if (is_pure_permute) {
-        ScopedRecycledTensor base_t{&pool, nullptr};
-        if (AcquireAclTensor(pool, base_sh, src->mem_ptr, src->size, acl_dt, &base_t.tensor, false, nullptr) != ACL_SUCCESS)
-            return false;
-        aclIntArray* dims_arr = aclCreateIntArray(perm_dims.data(), perm_dims.size());
-        if (!dims_arr) return false;
-        struct ArrGuard {
-            aclIntArray* arr;
-            ~ArrGuard() { if (arr) aclDestroyIntArray(arr); }
-        } arr_guard{dims_arr};
-        aclnnStatus ws_ret = aclnnPermuteGetWorkspaceSize(
-            base_t.tensor, dims_arr, out_t.tensor, &ws_size, &executor);
-        if (ws_ret == ACL_SUCCESS)
-            return launch_acl_checked(ws_ret, ws_size, executor, aclnnPermute);
-        ws_size = 0;
-        executor = nullptr;
-    }
-
-    ScopedRecycledTensor src_t{&pool, nullptr};
-    if (AcquireAclTensor(pool, out_sh, src->mem_ptr, src->size, acl_dt, &src_t.tensor, false, src) != ACL_SUCCESS)
-        return false;
-    aclnnStatus ws_ret = aclnnInplaceCopyGetWorkspaceSize(
-        out_t.tensor, src_t.tensor, &ws_size, &executor);
-    return launch_acl_checked(ws_ret, ws_size, executor, aclnnInplaceCopy);
+    return dt_ok && acl_permute(src, out);
 }
 
 bool acl_eager_conv_transpose2d(

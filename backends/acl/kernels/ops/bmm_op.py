@@ -1,4 +1,4 @@
-"""Batched matrix product as one mapped graph node, not a generated CodeOp.
+"""Batched matrix product using one real mapped node per component product.
 
 The same node as `matmul_op.MatmulACL`: `mapped_matmul` picks
 `aclnnBatchMatMul` from the operand rank, and `BatchMatMulOpRunner` folds every

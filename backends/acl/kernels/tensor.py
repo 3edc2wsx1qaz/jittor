@@ -135,11 +135,11 @@ def _scan_acl(x, dim, op_code):
     d = _normalize_acl_dim(dim, x.ndim)
     if d is None:
         return None
-    if op_code == _SCAN_OP_SUM and 1 <= x.ndim <= 8 and x.numel() > 0 and _dt_in(x, ("complex64",)):
+    if op_code == _SCAN_OP_SUM and x.ndim >= 1 and x.numel() > 0 and _dt_in(x, ("complex64",)):
         # Mirror acl_dispatch_scan when the direct binding is unavailable.
         original = list(x.shape)
         dense = x.clone() if x._storage_offset() else _contiguous_if_needed(x)
-        if x.ndim == 8:
+        if x.ndim >= 8:
             inner = 1
             for n in original[d + 1:]:
                 inner *= n
@@ -148,8 +148,8 @@ def _scan_acl(x, dim, op_code):
         lanes = jt.reinterpret_view(dense, list(dense.shape) + [2], "float32")
         sums = jt.core.ops.scan(lanes, d, op_code, False, False)
         result = jt.reinterpret_view(sums, list(dense.shape), "complex64")
-        return result.reshape(original) if x.ndim == 8 else result
-    if 1 <= x.ndim <= 8 and x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
+        return result.reshape(original) if x.ndim >= 8 else result
+    if x.ndim >= 1 and x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
         return jt.core.ops.scan(x, d, op_code, False, False)
     return None
 
@@ -269,8 +269,8 @@ def unique_acl(x, sorted=True, return_inverse=False, return_counts=False, dim=No
 _ACL_PAYLOAD_DTYPES = _ACL_FLOAT_AND_INT_DTYPES + ("bool", "complex64")
 
 
-def _acl_payload_supported(x):
-    return (isinstance(x, jt.Var) and x.ndim <= 8
+def _acl_payload_supported(x, max_rank=8):
+    return (isinstance(x, jt.Var) and x.ndim <= max_rank
             and _dt_in(x, _ACL_PAYLOAD_DTYPES)
             and (not _dt_in(x, ("bfloat16",)) or supports_bfloat16()))
 
@@ -437,7 +437,7 @@ def multinomial_single_draw_acl(weights, num_samples=1, replacement=False):
 
 
 def cumsum_acl(input, dim=-1):
-    if not _acl_payload_supported(input) or not isinstance(dim, Integral):
+    if not _acl_payload_supported(input, max_rank=32) or not isinstance(dim, Integral):
         return None
     if input.ndim == 0:
         return input.clone() if int(dim) in (0, -1) else None
