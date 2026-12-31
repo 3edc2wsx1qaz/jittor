@@ -22,6 +22,7 @@ namespace jittor { DECLARE_FLAG(int, acl_allow_hf32); }
 #include "ops/composite/code_source.h"
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <list>
 #include <limits>
 #include <map>
@@ -450,13 +451,18 @@ PyObject* cuda_eager_where(PyObject* cond, PyObject* a, PyObject* b) {
     if (dev_c != dev_a || dev_a != dev_b) return none();
     if (cv->dtype() != ns_bool || av->dtype() != bv->dtype()) return none();
     if (cv->shape != av->shape || av->shape != bv->shape) return none();
-    if ((cv->placement.explicit_backend && cv->placement.device.backend != BackendId::Acl)
-            || (av->placement.explicit_backend && av->placement.device.backend != BackendId::Acl)
-            || (bv->placement.explicit_backend && bv->placement.device.backend != BackendId::Acl))
+    if (!acl_eager_var_placement_ok(cv) || !acl_eager_var_placement_ok(av)
+            || !acl_eager_var_placement_ok(bv))
+        return none();
+    if (av->dtype().is_complex() && (av->dtype() != ns_complex64
+            || !acl_dispatch_owners_unchanged()
+            || !kernel_backend_sole_unconditional_named_candidate(
+                "tensor.where", "acl", "jittor.backends.acl.kernels.tensor", "where_acl")))
         return none();
     VarPtr out;
     {
         FastEagerCudaScope scope(dev_a, true);
+        if (!scope.try_entry.owns) return none();
         out = alloc_cuda_var(av->shape, av->dtype(), dev_a, av->shape.size() == 0);
         if (!acl_eager_where(cv, av, bv, out.ptr))
             return none();
@@ -483,7 +489,10 @@ PyObject* cuda_eager_stack(PyObject* tensors, int dim) {
     Var* first = nullptr;
     int dev_id = -1;
     if (!can_eager_cuda_var(items[0], first, dev_id)) return none();
-    if (first->placement.explicit_backend && first->placement.device.backend != BackendId::Acl)
+    if (!acl_eager_var_placement_ok(first) || first->size > INT64_MAX / n)
+        return none();
+    if (first->dtype().is_complex() && (first->dtype() != ns_complex64
+            || !acl_dispatch_owners_unchanged()))
         return none();
     int nd = static_cast<int>(first->shape.size());
     if (nd == 0 || nd + 1 > 8) return none();
@@ -497,7 +506,7 @@ PyObject* cuda_eager_stack(PyObject* tensors, int dim) {
         int dev_i = -1;
         if (!can_eager_cuda_var(items[i], vi, dev_i) || dev_i != dev_id
                 || vi->dtype() != first->dtype() || vi->shape != first->shape
-                || (vi->placement.explicit_backend && vi->placement.device.backend != BackendId::Acl))
+                || !acl_eager_var_placement_ok(vi))
             return none();
         vars.push_back(vi);
     }
@@ -508,6 +517,7 @@ PyObject* cuda_eager_stack(PyObject* tensors, int dim) {
     VarPtr out;
     {
         FastEagerCudaScope scope(dev_id, true);
+        if (!scope.try_entry.owns) return none();
         out = alloc_cuda_var(out_shape, first->dtype(), dev_id, false);
         if (!acl_eager_stack(vars, d, out.ptr)) return none();
     }
@@ -2631,6 +2641,12 @@ PyObject* cuda_eager_scatter_inplace(PyObject* x_obj, int dim, PyObject* idx_obj
     else if (dt == ns_int32) dtype_id = 3;
     else if (dt == ns_int64) dtype_id = 4;
     else if (dt == ns_bool) dtype_id = 5;
+#ifdef IS_ACL
+    // Only an overwrite can transport the two components as one word.
+    if (accel_backend == BackendId::Acl && dt == ns_complex64) {
+        if (is_add) Py_RETURN_NONE;
+    } else
+#endif
     if (dtype_id < 0 || (is_add && dtype_id > 3)) Py_RETURN_NONE;
 
     const NanoString idt = idx->dtype();
@@ -2670,8 +2686,34 @@ PyObject* cuda_eager_scatter_inplace(PyObject* x_obj, int dim, PyObject* idx_obj
             Py_RETURN_NONE;
     } else {
         if (x->device_id >= 0 && x->device_id != src_dev) Py_RETURN_NONE;
-        float cval = 1.0f;
-        if (!extract_pending_host_f32(x, cval) || cval != 0.0f) Py_RETURN_NONE;
+#ifdef IS_ACL
+        if (dt == ns_complex64) {
+            // A real-valued zero test would lose signed zeros or imaginary bits.
+            auto* expand = x->input();
+            if (!expand || !expand->is_op(op_ids::broadcast_to())
+                    || expand->_inputs.size() != 1 || op_has_control_deps(expand))
+                Py_RETURN_NONE;
+            auto* scalar = expand->input(0);
+            if (!scalar || scalar->is_finished() || scalar->num != 1
+                    || scalar->dtype() != ns_complex64 || scalar->size != 8)
+                Py_RETURN_NONE;
+            auto version = scalar->peek_storage_version();
+            if (version && (version->value.load(std::memory_order_relaxed)
+                    || version->externally_visible.load(std::memory_order_relaxed)))
+                Py_RETURN_NONE;
+            auto* op = scalar->input();
+            if (!op || !op->is_op(op_ids::array()) || op_has_control_deps(op))
+                Py_RETURN_NONE;
+            auto* arr = static_cast<ArrayOp*>(op);
+            const uint64_t zero = 0;
+            if (!arr->host_value_known() || std::memcmp(arr->ptr<char>(), &zero, sizeof(zero)))
+                Py_RETURN_NONE;
+        } else
+#endif
+        {
+            float cval = 1.0f;
+            if (!extract_pending_host_f32(x, cval) || cval != 0.0f) Py_RETURN_NONE;
+        }
         x_pending_zero = true;
     }
 
@@ -2751,6 +2793,8 @@ PyObject* acl_eager_gather_py(PyObject* x_obj, int64 dim, PyObject* idx_obj) {
         if (a != d && iv->shape[a] > xv->shape[a]) Py_RETURN_NONE;
     }
     if (iv->dtype() != ns_int64 && iv->dtype() != ns_int32) Py_RETURN_NONE;
+    if (xv->dtype().is_complex() && (xv->dtype() != ns_complex64 || iv->num > INT64_MAX / 8))
+        Py_RETURN_NONE;
     VarPtr out;
     {
         FastEagerCudaScope scope(x_dev, true);
