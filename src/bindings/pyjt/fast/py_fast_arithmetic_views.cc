@@ -1524,10 +1524,13 @@ PyObject* acl_plain_binary(PyObject* self, PyObject* other) {
             || a->num <= 0 || b->num <= 0
             || a->shape.size() > 8 || b->shape.size() > 8)
         return none();
-    const NanoString dt = a->dtype();
-    if (b->dtype() != dt
+    const auto eager_op = Code < B_SUB ? FastBinaryOp::Add
+        : Code < B_MUL ? FastBinaryOp::Sub : FastBinaryOp::Mul;
+    const bool paired = acl_eager_complex_binary(a->dtype(), b->dtype(), static_cast<int>(eager_op));
+    const NanoString dt = paired ? ns_complex64 : a->dtype();
+    if (!paired && (b->dtype() != dt
             || (dt != ns_float32 && dt != ns_float16
-                && !(dt == ns_bfloat16 && acl_soc_supports_bfloat16())))
+                && !(dt == ns_bfloat16 && acl_soc_supports_bfloat16()))))
         return none();
     if (!(a->shape == b->shape || (a->num == 1 && b->num == 1)))
         return none();
@@ -1538,8 +1541,6 @@ PyObject* acl_plain_binary(PyObject* self, PyObject* other) {
     if (da.index != db.index) return none();
     const bool keep_implicit = !a->placement.explicit_backend && !b->placement.explicit_backend;
     if (Code % 2) std::swap(a, b);
-    const auto eager_op = Code < B_SUB ? FastBinaryOp::Add
-        : Code < B_MUL ? FastBinaryOp::Sub : FastBinaryOp::Mul;
     const NanoVector& out_shape = (a->shape.size() >= b->shape.size()) ? a->shape : b->shape;
     VarPtr out;
     {
@@ -3054,6 +3055,7 @@ static inline PyObject* try_acl_direct_reduce_method(
     const bool keep_implicit = !v->placement.explicit_backend;
     const NanoString dt = v->dtype();
     if (dt != ns_float32 && dt != ns_float16
+            && !(dt == ns_complex64 && !is_mean)
             && !(dt == ns_bfloat16 && acl_soc_supports_bfloat16()))
         return nullptr;
     const int nd = static_cast<int>(v->shape.size());
